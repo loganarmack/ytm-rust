@@ -1,0 +1,14 @@
+# Example machine-specific build settings (VS 2017 Build Tools + Windows 10 SDK).
+# Copy to .cargo/config.toml and adjust the paths; that file is git-ignored.
+
+[target.x86_64-pc-windows-msvc]
+linker = "C:\\Program Files (x86)\\Microsoft Visual Studio\\2017\\BuildTools\\VC\\Tools\\MSVC\\14.16.27023\\bin\\Hostx64\\x64\\link.exe"
+
+[env]
+LIB = "C:\\Program Files (x86)\\Microsoft Visual Studio\\2017\\BuildTools\\VC\\Tools\\MSVC\\14.16.27023\\lib\\x64;C:\\Program Files (x86)\\Windows Kits\\10\\Lib\\10.0.17763.0\\um\\x64;C:\\Program Files (x86)\\Windows Kits\\10\\Lib\\10.0.17763.0\\ucrt\\x64"
+INCLUDE = "C:\\Program Files (x86)\\Microsoft Visual Studio\\2017\\BuildTools\\VC\\Tools\\MSVC\\14.16.27023\\include;C:\\Program Files (x86)\\Windows Kits\\10\\Include\\10.0.17763.0\\ucrt;C:\\Program Files (x86)\\Windows Kits\\10\\Include\\10.0.17763.0\\um;C:\\Program Files (x86)\\Windows Kits\\10\\Include\\10.0.17763.0\\shared"
+# libopus (audiopus_sys) is built from source with CMake. This machine has
+# VS 2017 Build Tools; the cmake crate would otherwise default to VS 2022.
+CMAKE = "C:\\path\\to\\cmake\\bin\\cmake.exe"
+CMAKE_GENERATOR = "Visual Studio 15 2017"
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"

@@ -1,0 +1,43 @@
+[package]
+name = "ytm-rust"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight, reliable native Rust desktop client for YouTube Music"
+
+[dependencies]
+anyhow = "1"
+crossbeam-channel = "0.5"
+directories = "5"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+egui = "0.31"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+lru = "0.12"
+muda = "0.15"
+rand = "0.8"
+raw-window-handle = "0.6"
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls", "gzip", "brotli", "deflate"] }
+rubato = "0.16"
+rodio = { version = "0.20", default-features = false, features = ["symphonia-aac", "symphonia-isomp4", "symphonia-mp3", "symphonia-vorbis", "symphonia-flac", "symphonia-wav"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+souvlaki = "0.8"
+symphonia = { version = "0.5", features = ["aac", "isomp4", "mkv", "mp3", "vorbis", "flac", "wav"] }
+opus = "0.3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tray-icon = "0.19"
+url = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Security"] }
