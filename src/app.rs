@@ -19,6 +19,8 @@ const SESSION_REFRESH_EVERY: Duration = Duration::from_secs(6 * 3600);
 const YTDLP_UPDATE_EVERY_SECS: u64 = 7 * 24 * 3600;
 /// Open the next track this long before the current one ends.
 const PRELOAD_BEFORE_END_SECS: f64 = 25.0;
+/// Safety cap on liked-songs pages (~50 songs each).
+const LIKED_MAX_PAGES: usize = 200;
 
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -50,6 +52,8 @@ enum NavPage {
 enum LibraryTab {
     Liked,
     Playlists,
+    Albums,
+    Artists,
     History,
 }
 
@@ -69,6 +73,8 @@ enum AppTaskMsg {
     },
     SuggestionsLoaded(String, Vec<String>),
     LibraryLoaded(LibraryTab, Result<BrowsePage, String>),
+    /// A further page of liked songs, for load number `seq`.
+    LikedMore { seq: u64, page: BrowsePage },
     /// A play was reported to YouTube Music history.
     PlayRecorded,
     SessionRefreshed(Result<Option<crate::ytm::client::SessionStatus>, String>),
@@ -86,6 +92,12 @@ enum AppTaskMsg {
     },
     LyricsLoaded(String, Option<LyricsData>),
     AccountVerified(Result<AccountProfile, String>),
+    /// The account's rating of a song, fetched when it starts playing.
+    LikeStatusLoaded {
+        video_id: String,
+        status: LikeStatus,
+        requested_at: Instant,
+    },
     LikeUpdated {
         video_id: String,
         status: LikeStatus,
@@ -126,6 +138,10 @@ pub struct YtmApp {
     library_tab: LibraryTab,
     liked_page: Option<BrowsePage>,
     playlists_page: Option<BrowsePage>,
+    albums_page: Option<BrowsePage>,
+    /// Bumped on every liked-songs load, so stale pages are dropped.
+    liked_seq: u64,
+    artists_page: Option<BrowsePage>,
     history_page: Option<BrowsePage>,
     /// Play generation last reported to YouTube Music history.
     recorded_generation: Option<u64>,
@@ -142,6 +158,9 @@ pub struct YtmApp {
     generation_counter: u64,
     /// Next track queued in the engine for a gapless start: (generation, videoId).
     preloaded: Option<(u64, String)>,
+    /// When the user last rated a song themselves (a fetched rating that was
+    /// requested before this must not overwrite their click).
+    last_user_rating: Option<(String, Instant)>,
     seeking_value: Option<f64>,
     last_smtc_video_id: Option<String>,
     last_smtc_playing: Option<bool>,
@@ -244,6 +263,9 @@ impl YtmApp {
             library_tab: LibraryTab::Liked,
             liked_page: None,
             playlists_page: None,
+            albums_page: None,
+            liked_seq: 0,
+            artists_page: None,
             history_page: None,
             recorded_generation: None,
             loading_library: false,
@@ -254,6 +276,7 @@ impl YtmApp {
             play_generation: 0,
             generation_counter: 0,
             preloaded: None,
+            last_user_rating: None,
             seeking_value: None,
             last_smtc_video_id: None,
             last_smtc_playing: None,
@@ -402,6 +425,8 @@ impl YtmApp {
         let needs = match self.library_tab {
             LibraryTab::Liked => self.liked_page.is_none(),
             LibraryTab::Playlists => self.playlists_page.is_none(),
+            LibraryTab::Albums => self.albums_page.is_none(),
+            LibraryTab::Artists => self.artists_page.is_none(),
             LibraryTab::History => true,
         };
         if needs && !self.loading_library {
@@ -413,10 +438,39 @@ impl YtmApp {
         self.loading_library = true;
         let client = self.client.clone();
         let tx = self.tx.clone();
+        if tab == LibraryTab::Liked {
+            // Liked songs come ~50 at a time: show the first page, then keep
+            // fetching the rest in the background.
+            self.liked_seq += 1;
+            let seq = self.liked_seq;
+            self.rt.spawn(async move {
+                let first = client.fetch_liked_songs().await.map_err(|e| e.to_string());
+                let mut next = first.as_ref().ok().and_then(|p| p.continuation.clone());
+                let _ = tx.send(AppTaskMsg::LibraryLoaded(tab, first));
+                for _ in 0..LIKED_MAX_PAGES {
+                    let Some(token) = next.take() else { break };
+                    match client.browse_continuation(&token).await {
+                        Ok(page) => {
+                            next = page.continuation.clone();
+                            if tx.send(AppTaskMsg::LikedMore { seq, page }).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!("Liked songs: stopped paging: {e}");
+                            break;
+                        }
+                    }
+                }
+            });
+            return;
+        }
         self.rt.spawn(async move {
             let res = match tab {
                 LibraryTab::Liked => client.fetch_liked_songs().await,
                 LibraryTab::Playlists => client.fetch_library_playlists().await,
+                LibraryTab::Albums => client.fetch_library_albums().await,
+                LibraryTab::Artists => client.fetch_library_artists().await,
                 LibraryTab::History => client.fetch_history().await,
             }
             .map_err(|e| e.to_string());
@@ -464,6 +518,17 @@ impl YtmApp {
         } else {
             self.fetch_up_next(&track.video_id, track.playlist_id.as_deref(), false);
         }
+    }
+
+    /// Play `track` followed by its YouTube Music mix (song radio), replacing
+    /// the queue whatever list it was picked from.
+    fn start_mix(&mut self, track: Track) {
+        self.queue = vec![track.clone()];
+        self.current_index = Some(0);
+        self.start_current_track();
+        let mix = format!("RDAMVM{}", track.video_id);
+        self.fetch_up_next(&track.video_id, Some(&mix), true);
+        self.set_toast(format!("Starting a mix from {}", track.title));
     }
 
     fn play_track_list(&mut self, mut tracks: Vec<Track>, start_index: usize, shuffle: bool) {
@@ -534,6 +599,26 @@ impl YtmApp {
         if let Some(ref tray) = self.tray {
             tray.set_tooltip(&format!("{} — {}", track.title, track.artists_display()));
         }
+        self.fetch_like_status(track.video_id.clone());
+    }
+
+    /// Ask YouTube whether the account has liked this song, so the heart is
+    /// filled even when the list it came from didn't say.
+    fn fetch_like_status(&self, video_id: String) {
+        if !self.client.is_authenticated() {
+            return;
+        }
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let requested_at = Instant::now();
+        self.rt.spawn(async move {
+            match client.fetch_like_status(&video_id).await {
+                Ok(status) => {
+                    let _ = tx.send(AppTaskMsg::LikeStatusLoaded { video_id, status, requested_at });
+                }
+                Err(e) => tracing::debug!("Like status unavailable: {e}"),
+            }
+        });
     }
 
     /// The engine already moved on to the preloaded track: advance the queue
@@ -671,6 +756,7 @@ impl YtmApp {
             return;
         }
         self.apply_like_locally(&video_id, target);
+        self.last_user_rating = Some((video_id.clone(), Instant::now()));
         let client = self.client.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -802,9 +888,19 @@ impl YtmApp {
                         Ok(p) => match tab {
                             LibraryTab::Liked => self.liked_page = Some(p),
                             LibraryTab::Playlists => self.playlists_page = Some(p),
+                            LibraryTab::Albums => self.albums_page = Some(p),
+                            LibraryTab::Artists => self.artists_page = Some(p),
                             LibraryTab::History => self.history_page = Some(p),
                         },
                         Err(e) => self.set_toast(format!("Library error: {e}")),
+                    }
+                }
+                AppTaskMsg::LikedMore { seq, page } => {
+                    if seq == self.liked_seq {
+                        if let Some(liked) = self.liked_page.as_mut() {
+                            liked.tracks.extend(page.tracks);
+                            liked.continuation = page.continuation;
+                        }
                     }
                 }
                 AppTaskMsg::DetailLoaded {
@@ -884,6 +980,8 @@ impl YtmApp {
                                 self.home_page = None;
                                 self.liked_page = None;
                                 self.playlists_page = None;
+                                self.albums_page = None;
+                                self.artists_page = None;
                                 self.load_home();
                             }
                         }
@@ -893,6 +991,15 @@ impl YtmApp {
                             }
                             self.auth_status_msg = Some(format!("Auth check failed: {e}"));
                         }
+                    }
+                }
+                AppTaskMsg::LikeStatusLoaded { video_id, status, requested_at } => {
+                    let user_rated_since = self
+                        .last_user_rating
+                        .as_ref()
+                        .is_some_and(|(v, t)| *v == video_id && *t >= requested_at);
+                    if !user_rated_since {
+                        self.apply_like_locally(&video_id, status);
                     }
                 }
                 AppTaskMsg::LikeUpdated {

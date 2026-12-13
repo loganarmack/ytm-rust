@@ -549,6 +549,10 @@ fn parse_shelf_into(shelf: &Value, page: &mut BrowsePage, default_title: &str) {
 }
 
 fn parse_header_into(val: &Value, page: &mut BrowsePage) {
+    // Playlists the account owns wrap the normal header in an editable one.
+    if let Some(inner) = val.pointer("/musicEditablePlaylistDetailHeaderRenderer/header") {
+        parse_header_into(inner, page);
+    }
     if let Some(hdr) = val
         .get("musicDetailHeaderRenderer")
         .or_else(|| val.get("musicResponsiveHeaderRenderer"))
@@ -586,6 +590,88 @@ fn parse_header_into(val: &Value, page: &mut BrowsePage) {
 }
 
 pub fn parse_browse_response(root: &Value) -> BrowsePage {
+    let mut page = parse_browse_response_inner(root);
+    fill_from_album_header(root, &mut page);
+    page
+}
+
+/// The first `musicResponsiveHeaderRenderer` anywhere in the response.
+fn find_responsive_header(v: &Value) -> Option<&Value> {
+    match v {
+        Value::Object(map) => map.get("musicResponsiveHeaderRenderer").or_else(|| map.values().find_map(find_responsive_header)),
+        Value::Array(items) => items.iter().find_map(find_responsive_header),
+        _ => None,
+    }
+}
+
+/// Album pages name the artist and carry the cover once, in the header; the
+/// song rows have neither. Copy them onto songs that lack them, and put the
+/// artist in the subtitle ("Single • Artist • 2026").
+fn fill_from_album_header(root: &Value, page: &mut BrowsePage) {
+    let Some(hdr) = find_responsive_header(root) else { return };
+    let artists: Vec<ArtistRef> = hdr
+        .pointer("/straplineTextOne/runs")
+        .and_then(Value::as_array)
+        .map(|runs| {
+            runs.iter()
+                .filter_map(|run| {
+                    let name = run.get("text").and_then(Value::as_str)?.trim();
+                    let browse_id = run
+                        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    // Separators (" & ", ", ") have no link; keep linked names
+                    // and any plain run that isn't just punctuation.
+                    let is_sep = browse_id.is_none() && name.chars().all(|c| !c.is_alphanumeric());
+                    (!name.is_empty() && !is_sep).then(|| ArtistRef { name: name.to_string(), browse_id })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let is_album = root
+        .pointer("/microformat/microformatDataRenderer/urlCanonical")
+        .and_then(Value::as_str)
+        .is_some_and(|u| u.contains("/playlist?list=OLAK") || u.contains("/browse/MPRE"))
+        || hdr.pointer("/subtitle/runs/0/text").and_then(Value::as_str).is_some_and(|t| {
+            matches!(t, "Album" | "Single" | "EP")
+        });
+    if !is_album {
+        return;
+    }
+    let cover = page.thumbnail_url.clone();
+    for t in &mut page.tracks {
+        if t.artists.is_empty() {
+            t.artists = artists.clone();
+        }
+        if t.thumbnail_url.is_none() {
+            t.thumbnail_url = cover.clone();
+        }
+    }
+    for shelf in &mut page.shelves {
+        for item in &mut shelf.items {
+            if let BrowseItem::Track(t) = item {
+                if t.artists.is_empty() {
+                    t.artists = artists.clone();
+                }
+                if t.thumbnail_url.is_none() {
+                    t.thumbnail_url = cover.clone();
+                }
+            }
+        }
+    }
+    if !artists.is_empty() {
+        let names = artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+        page.subtitle = Some(match page.subtitle.take() {
+            Some(sub) => match sub.split_once(" • ") {
+                Some((kind, rest)) => format!("{kind} • {names} • {rest}"),
+                None => format!("{sub} • {names}"),
+            },
+            None => names,
+        });
+    }
+}
+
+fn parse_browse_response_inner(root: &Value) -> BrowsePage {
     let mut page = BrowsePage::default();
 
     if let Some(hdr) = root.get("header") {

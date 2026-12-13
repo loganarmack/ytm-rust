@@ -39,6 +39,10 @@ pub enum Icon {
     Close,
     Refresh,
     History,
+    Playlist,
+    Album,
+    Artist,
+    Radio,
     Note,
     Logout,
 }
@@ -244,6 +248,33 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             line(&[(0.22, 0.18), (0.22, 0.82)]);
             line(&[(0.4, 0.18), (0.4, 0.82)]);
             line(&[(0.54, 0.24), (0.68, 0.18), (0.86, 0.78), (0.72, 0.84), (0.54, 0.24)]);
+        }
+        Icon::Radio => {
+            // Broadcast: a dot with two pairs of arcs radiating out.
+            painter.circle_filled(p(0.5, 0.5), s * 0.07, color);
+            for (r, span) in [(0.2, 0.22), (0.34, 0.2)] {
+                painter.add(Shape::line(arc(0.5, 0.5, r, -PI * span, PI * span), st));
+                painter.add(Shape::line(arc(0.5, 0.5, r, PI * (1.0 - span), PI * (1.0 + span)), st));
+            }
+        }
+        Icon::Album => {
+            // A record: outer disc, label ring, spindle hole.
+            painter.circle_stroke(p(0.5, 0.5), s * 0.34, st);
+            painter.circle_stroke(p(0.5, 0.5), s * 0.12, st);
+            painter.circle_filled(p(0.5, 0.5), s * 0.035, color);
+        }
+        Icon::Artist => {
+            // Head and shoulders.
+            painter.circle_stroke(p(0.5, 0.34), s * 0.15, st);
+            painter.add(Shape::line(arc(0.5, 0.86, 0.3, PI * 1.08, PI * 1.92), st));
+        }
+        Icon::Playlist => {
+            // A list with a music note: three lines, the last one shorter.
+            line(&[(0.14, 0.26), (0.66, 0.26)]);
+            line(&[(0.14, 0.44), (0.66, 0.44)]);
+            line(&[(0.14, 0.62), (0.44, 0.62)]);
+            painter.circle_filled(p(0.66, 0.76), s * 0.095, color);
+            line(&[(0.75, 0.76), (0.75, 0.42), (0.88, 0.5)]);
         }
         Icon::Settings => {
             painter.circle_stroke(p(0.5, 0.5), s * 0.13, st);

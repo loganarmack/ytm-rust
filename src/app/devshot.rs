@@ -4,7 +4,7 @@
 //! `YTM_SHOT_SCRIPT` is a `;`-separated list of steps, e.g.
 //! `wait:6;shot:home;search:daft punk;wait:4;shot:search;quit`
 //! Steps: wait:<secs> · shot:<name> · home · explore · library · settings ·
-//! search:<query> · open (first album/playlist on the page) · play (first
+//! search:<query> · open[:n] (nth album/playlist on the page, default first) · play (first
 //! track on the page, muted) · drawer:queue|lyrics|close · signin · quit.
 //! While active, config is never saved and audio is muted. Set
 //! `YTM_SHOT_SIGNED_OUT=1` to ignore the saved sign-in (shareable images).
@@ -44,12 +44,17 @@ fn first_track(page: &BrowsePage) -> Option<Track> {
     })
 }
 
-fn first_collection(page: &BrowsePage) -> Option<(String, String)> {
-    page.shelves.iter().flat_map(|s| s.items.iter()).find_map(|i| match i {
-        BrowseItem::Album(a) => Some((a.title.clone(), a.browse_id.clone())),
-        BrowseItem::Playlist(p) => Some((p.title.clone(), p.browse_id.clone())),
-        _ => None,
-    })
+/// The `n`th album or playlist on the page (0-based).
+fn nth_collection(page: &BrowsePage, n: usize) -> Option<(String, String)> {
+    page.shelves
+        .iter()
+        .flat_map(|s| s.items.iter())
+        .filter_map(|i| match i {
+            BrowseItem::Album(a) => Some((a.title.clone(), a.browse_id.clone())),
+            BrowseItem::Playlist(p) => Some((p.title.clone(), p.browse_id.clone())),
+            _ => None,
+        })
+        .nth(n)
 }
 
 impl YtmApp {
@@ -58,7 +63,13 @@ impl YtmApp {
             NavPage::Home => self.home_page.clone(),
             NavPage::Explore => self.explore_page.clone(),
             NavPage::Search => self.search_results.clone(),
-            NavPage::Library => self.liked_page.clone(),
+            NavPage::Library => match self.library_tab {
+                LibraryTab::Liked => self.liked_page.clone(),
+                LibraryTab::Playlists => self.playlists_page.clone(),
+                LibraryTab::Albums => self.albums_page.clone(),
+                LibraryTab::Artists => self.artists_page.clone(),
+                LibraryTab::History => self.history_page.clone(),
+            },
             NavPage::Detail { browse_id, .. } => self.detail_cache.get(browse_id).cloned(),
             NavPage::Settings => None,
         }
@@ -99,19 +110,31 @@ impl YtmApp {
                     "home" => self.navigate_to(NavPage::Home),
                     "explore" => self.navigate_to(NavPage::Explore),
                     "library" => self.navigate_to(NavPage::Library),
+                    "albums" | "artists" => {
+                        self.library_tab =
+                            if cmd == "albums" { super::LibraryTab::Albums } else { super::LibraryTab::Artists };
+                        self.navigate_to(NavPage::Library);
+                        self.ensure_library_loaded();
+                    }
+                    "playlists" => {
+                        self.library_tab = super::LibraryTab::Playlists;
+                        self.navigate_to(NavPage::Library);
+                        self.ensure_library_loaded();
+                    }
                     "history" => {
                         self.library_tab = super::LibraryTab::History;
                         self.navigate_to(NavPage::Library);
                         self.ensure_library_loaded();
                     }
                     "settings" => self.navigate_to(NavPage::Settings),
+                    "goto" => self.navigate_to(NavPage::Detail { title: String::new(), browse_id: arg.to_string() }),
                     "search" => {
                         self.search_input = arg.to_string();
                         self.run_search(arg);
                         self.navigate_to(NavPage::Search);
                     }
                     "open" => {
-                        if let Some((title, browse_id)) = self.dev_current_page().as_ref().and_then(first_collection) {
+                        if let Some((title, browse_id)) = self.dev_current_page().as_ref().and_then(|p| nth_collection(p, arg.parse().unwrap_or(0))) {
                             self.navigate_to(NavPage::Detail { title, browse_id });
                         }
                     }
@@ -119,6 +142,12 @@ impl YtmApp {
                         if let Some(t) = self.dev_current_page().as_ref().and_then(first_track) {
                             self.audio.set_volume(0.0, true, false, false);
                             self.play_track_now(t, true);
+                        }
+                    }
+                    "mix" => {
+                        if let Some(t) = self.dev_current_page().as_ref().and_then(first_track) {
+                            self.audio.set_volume(0.0, true, false, false);
+                            self.start_mix(t);
                         }
                     }
                     "drawer" => match arg {

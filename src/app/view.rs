@@ -184,6 +184,10 @@ impl YtmApp {
             self.play_track_now(track.clone(), true);
             close = true;
         }
+        if Self::menu_item(ui, Icon::Radio, "Start mix").clicked() {
+            self.start_mix(track.clone());
+            close = true;
+        }
         if Self::menu_item(ui, Icon::PlayNext, "Play next").clicked() {
             self.enqueue_track(track.clone(), true);
             close = true;
@@ -194,14 +198,14 @@ impl YtmApp {
         }
         if let Some(alb) = track.album.as_ref() {
             if let Some(bid) = alb.browse_id.clone() {
-                if Self::menu_item(ui, Icon::Library, "Go to album").clicked() {
+                if Self::menu_item(ui, Icon::Album, "Go to album").clicked() {
                     self.navigate_to(NavPage::Detail { title: alb.title.clone(), browse_id: bid });
                     close = true;
                 }
             }
         }
         if let Some(ar) = track.artists.iter().find(|a| a.browse_id.is_some()) {
-            if Self::menu_item(ui, Icon::Explore, "Go to artist").clicked() {
+            if Self::menu_item(ui, Icon::Artist, "Go to artist").clicked() {
                 self.navigate_to(NavPage::Detail {
                     title: ar.name.clone(),
                     browse_id: ar.browse_id.clone().unwrap_or_default(),
@@ -587,6 +591,30 @@ impl YtmApp {
         }
     }
 
+    /// Albums, playlists or artists as a wrapping grid of cards (library tabs).
+    fn card_grid(&mut self, ui: &mut egui::Ui, items: &[BrowseItem]) {
+        let gap = 18.0;
+        let cols = (((ui.available_width() + gap) / (CARD_W + gap)).floor() as usize).max(1);
+        let mut action = CardAction::None;
+        for row in items.chunks(cols) {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for item in row {
+                    match self.card(ui, item) {
+                        CardAction::None => {}
+                        a => action = a,
+                    }
+                }
+            });
+            ui.add_space(14.0);
+        }
+        match action {
+            CardAction::Play(t) => self.play_track_now(t, true),
+            CardAction::Open(title, browse_id) => self.navigate_to(NavPage::Detail { title, browse_id }),
+            CardAction::None => {}
+        }
+    }
+
     // ── Chrome: sidebar, top bar ───────────────────────────────────────
 
     fn sidebar(&mut self, ctx: &egui::Context, snap: &AudioSnapshotCopy) {
@@ -632,7 +660,9 @@ impl YtmApp {
                     ui.add_space(6.0);
                     for (icon, label, tab) in [
                         (Icon::HeartFilled, "Liked music", LibraryTab::Liked),
-                        (Icon::Library, "Playlists", LibraryTab::Playlists),
+                        (Icon::Playlist, "Playlists", LibraryTab::Playlists),
+                        (Icon::Album, "Albums", LibraryTab::Albums),
+                        (Icon::Artist, "Artists", LibraryTab::Artists),
                         (Icon::History, "History", LibraryTab::History),
                     ] {
                         let selected = self.page == NavPage::Library && self.library_tab == tab;
@@ -904,6 +934,8 @@ impl YtmApp {
             for (tab, label) in [
                 (LibraryTab::Liked, "Liked music"),
                 (LibraryTab::Playlists, "Playlists"),
+                (LibraryTab::Albums, "Albums"),
+                (LibraryTab::Artists, "Artists"),
                 (LibraryTab::History, "History"),
             ] {
                 if chip(ui, label, self.library_tab == tab).clicked() {
@@ -947,8 +979,22 @@ impl YtmApp {
         let page_opt = match self.library_tab {
             LibraryTab::Liked => self.liked_page.clone(),
             LibraryTab::Playlists => self.playlists_page.clone(),
+            LibraryTab::Albums => self.albums_page.clone(),
+            LibraryTab::Artists => self.artists_page.clone(),
             LibraryTab::History => self.history_page.clone(),
         };
+        let empty_msg = match self.library_tab {
+            LibraryTab::Albums => Some(("No saved albums", "Albums you save on YouTube Music show up here.")),
+            LibraryTab::Artists => Some(("No followed artists", "Artists you subscribe to on YouTube Music show up here.")),
+            _ => None,
+        };
+        if let (Some((title, body)), Some(page)) = (empty_msg, page_opt.as_ref()) {
+            if page.shelves.iter().all(|s| s.items.is_empty()) && page.tracks.is_empty() {
+                let icon = if self.library_tab == LibraryTab::Albums { Icon::Album } else { Icon::Artist };
+                self.empty_state(ui, icon, title, body);
+                return;
+            }
+        }
         if self.loading_library && page_opt.is_none() {
             Self::loading_block(ui);
         } else if let Some(page) = page_opt {
@@ -994,6 +1040,10 @@ impl YtmApp {
                 for (i, t) in page.tracks.iter().enumerate() {
                     self.track_row(ui, t, i, &page.tracks, playing);
                 }
+            } else if matches!(self.library_tab, LibraryTab::Playlists | LibraryTab::Albums | LibraryTab::Artists) {
+                let items: Vec<BrowseItem> = page.shelves.iter().flat_map(|s| s.items.iter().cloned()).collect();
+                ui.add_space(4.0);
+                self.card_grid(ui, &items);
             } else {
                 self.browse_page(ui, &page, true, playing);
             }
@@ -1063,8 +1113,17 @@ impl YtmApp {
                 self.track_row(ui, t, i, &detail.tracks, playing);
             }
         }
-        if !detail.shelves.is_empty() {
-            self.browse_page(ui, &detail, true, playing);
+        // Song shelves that only repeat the list above (an album's "Tracks")
+        // are skipped; other shelves (other versions, related) stay.
+        let mut rest = detail.clone();
+        rest.shelves.retain(|s| {
+            !s.items.iter().all(|i| match i {
+                BrowseItem::Track(t) => detail.tracks.iter().any(|d| d.video_id == t.video_id),
+                _ => false,
+            })
+        });
+        if !rest.shelves.is_empty() {
+            self.browse_page(ui, &rest, true, playing);
         }
         if let Some(cont) = detail.continuation {
             ui.add_space(16.0);
@@ -1169,6 +1228,8 @@ impl YtmApp {
             self.save_config();
             self.liked_page = None;
             self.playlists_page = None;
+            self.albums_page = None;
+            self.artists_page = None;
             self.history_page = None;
             self.set_toast("Signed out");
         }

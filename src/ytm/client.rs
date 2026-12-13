@@ -318,6 +318,18 @@ impl YtmClient {
         Ok(parse_browse_response(&json))
     }
 
+    /// Albums saved to the library.
+    pub async fn fetch_library_albums(&self) -> Result<BrowsePage> {
+        let json = self.post_ytm("browse", json!({ "browseId": "FEmusic_liked_albums" })).await?;
+        Ok(parse_browse_response(&json))
+    }
+
+    /// Artists the account follows (subscriptions).
+    pub async fn fetch_library_artists(&self) -> Result<BrowsePage> {
+        let json = self.post_ytm("browse", json!({ "browseId": "FEmusic_library_corpus_artists" })).await?;
+        Ok(parse_browse_response(&json))
+    }
+
     pub async fn fetch_library_playlists(&self) -> Result<BrowsePage> {
         let json = self
             .post_ytm("browse", json!({ "browseId": "FEmusic_liked_playlists" }))
@@ -423,6 +435,30 @@ impl YtmClient {
             .post_ytm("browse", json!({ "browseId": lyrics_browse_id }))
             .await?;
         Ok(parse_lyrics_response(&json))
+    }
+
+    /// The signed-in account's rating of one song. Queue, search and list
+    /// responses don't carry it; the watch ("next") response does, in the
+    /// player overlay's like button.
+    pub async fn fetch_like_status(&self, video_id: &str) -> Result<LikeStatus> {
+        if !self.is_authenticated() {
+            return Err(anyhow!("not signed in"));
+        }
+        let json = self.post_ytm("next", json!({ "videoId": video_id, "isAudioOnly": true })).await?;
+        let status = json
+            .pointer("/playerOverlays/playerOverlayRenderer/actions")
+            .and_then(Value::as_array)
+            .and_then(|actions| {
+                actions
+                    .iter()
+                    .find_map(|a| a.pointer("/likeButtonRenderer/likeStatus").and_then(Value::as_str))
+            })
+            .ok_or_else(|| anyhow!("no like status for {video_id}"))?;
+        Ok(match status {
+            "LIKE" => LikeStatus::Like,
+            "DISLIKE" => LikeStatus::Dislike,
+            _ => LikeStatus::Indifferent,
+        })
     }
 
     pub async fn set_like_status(&self, video_id: &str, status: LikeStatus) -> Result<()> {
