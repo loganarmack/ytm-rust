@@ -19,6 +19,7 @@ A lightweight, pure-Rust native desktop client for YouTube Music — built for l
   - Multi-client InnerTube stream resolver (`VISIONOS`, then `ANDROID_VR` / `IOS`) that verifies each URL serves the whole file, with a `yt-dlp` fallback (using your sign-in cookie) for login-gated tracks.
   - **Premium audio**: signed-in Premium accounts get 256 kbps Opus via yt-dlp. The next track is prefetched; a cold-started track plays the standard stream and switches to Premium mid-track at an exact sample with a 25 ms crossfade.
   - Audio quality selection (`High`, `Medium`, `Low`), exponential volume curve, loudness normalization (`loudnessDb`), and automatic SponsorBlock segment skipping.
+- **Music videos (libmpv)**: a Video button in the player bar shows the song's music video in the main area (double-click or the corner button for full screen, Esc to leave). mpv decodes the picture only; the audio engine stays the clock and the video is kept in step with it, following YouTube's song-to-video timing map. Synced lyrics in the Lyrics drawer follow the song too.
 - **YouTube Music Account Sync**:
   - Sign in using your `music.youtube.com` browser `Cookie` header (`SAPISIDHASH` authentication) to access Liked Music, Playlists, History, Like/Dislike syncing, and adding tracks to playlists.
 - **Desktop Integration**:
@@ -57,6 +58,14 @@ About 95% of tracks play directly. The rest refuse anonymous players and are fet
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) using your sign-in cookie. yt-dlp needs a JavaScript
 runtime for YouTube; [Deno](https://deno.com) is its default. Put `yt-dlp.exe` and `deno.exe` on
 your `PATH` (or `yt-dlp.exe` next to `ytm-rust.exe`).
+
+### Music videos (libmpv)
+
+Video needs `libmpv-2.dll` (from the `mpv-dev-x86_64-*.7z` builds at
+[shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake/releases), linked
+from mpv.io) next to `ytm-rust.exe` or on your `PATH`. Without it everything else works and the
+Video button says video is unavailable. Videos are fetched with yt-dlp, and songs only link to
+their music video when you are signed in.
 
 ### Scripted screenshots (development)
 

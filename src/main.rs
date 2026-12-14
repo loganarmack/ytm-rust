@@ -5,6 +5,7 @@ mod audio;
 mod config;
 mod desktop;
 mod ui;
+mod video;
 mod ytm;
 
 use eframe::egui;

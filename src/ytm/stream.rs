@@ -521,6 +521,51 @@ impl StreamResolver {
     }
 }
 
+/// The video stream (picture only, up to 1080p, H.264 preferred as it is the
+/// cheapest to decode) for `video_id`, and the User-Agent it must be fetched
+/// with.
+pub async fn resolve_video_stream(
+    client: &crate::ytm::client::YtmClient,
+    video_id: &str,
+) -> Result<(String, Option<String>)> {
+    let mut cmd = yt_dlp_command();
+    cmd.args([
+        "-f",
+        "bestvideo[height<=1080][vcodec^=avc1]/bestvideo[height<=1080]/best[height<=1080]",
+        "--no-playlist",
+        "--print",
+        "urls",
+        "--print",
+        "%(http_headers.User-Agent)s",
+    ]);
+    let cookie_file = client.auth_snapshot().and_then(|creds| {
+        let n = YT_DLP_RUN.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("ytm-rust-cookies-{}-v{n}.txt", std::process::id()));
+        std::fs::write(&path, netscape_cookie_file(&creds.cookie_header)).ok()?;
+        Some(path)
+    });
+    if let Some(path) = &cookie_file {
+        cmd.arg("--cookies").arg(path);
+    }
+    cmd.arg(format!("https://www.youtube.com/watch?v={video_id}"));
+    let output = cmd.output().await;
+    if let Some(path) = &cookie_file {
+        let _ = std::fs::remove_file(path);
+    }
+    let output = output.context("yt-dlp not available")?;
+    if !output.status.success() {
+        return Err(anyhow!("yt-dlp: {}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut lines = stdout.lines().map(str::trim);
+    let url = lines.next().unwrap_or("").to_string();
+    let ua = lines.next().filter(|s| !s.is_empty() && *s != "NA").map(str::to_string);
+    if url.is_empty() {
+        return Err(anyhow!("yt-dlp returned no video URL"));
+    }
+    Ok((url, ua))
+}
+
 /// yt-dlp: a copy next to our exe if present, else whatever is on PATH.
 /// (It also needs a JS runtime — Deno — on PATH for YouTube.)
 fn yt_dlp_command() -> Command {

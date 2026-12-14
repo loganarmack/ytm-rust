@@ -144,6 +144,29 @@ impl YtmApp {
                             self.play_track_now(t, true);
                         }
                     }
+                    "playid" => {
+                        let t = crate::ytm::types::Track {
+                            video_id: arg.to_string(),
+                            title: arg.to_string(),
+                            artists: Vec::new(),
+                            album: None,
+                            duration_secs: None,
+                            duration_text: None,
+                            thumbnail_url: None,
+                            playlist_id: None,
+                            set_video_id: None,
+                            like_status: crate::ytm::types::LikeStatus::Indifferent,
+                            is_explicit: false,
+                        };
+                        self.audio.set_volume(0.0, true, false, false);
+                        self.play_track_now(t, false);
+                    }
+                    "filter" => self.library_filter = arg.to_string(),
+                    "video" => self.toggle_video(ctx),
+                    "fullscreen" => {
+                        let on = !self.video.fullscreen;
+                        self.set_video_fullscreen(ctx, on);
+                    }
                     "mix" => {
                         if let Some(t) = self.dev_current_page().as_ref().and_then(first_track) {
                             self.audio.set_volume(0.0, true, false, false);

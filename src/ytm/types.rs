@@ -184,6 +184,24 @@ pub struct TrackInfo {
     /// Linked artists and album, for songs whose list didn't carry them.
     pub artists: Vec<ArtistRef>,
     pub album: Option<AlbumRef>,
+    /// The song's music video, if it has one.
+    pub video: Option<VideoSource>,
+}
+
+/// A video to show alongside a song.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoSource {
+    pub video_id: String,
+    /// How song time maps onto video time (a music video often has an
+    /// intro); empty when the video *is* the recording being played.
+    pub segments: Vec<VideoSegment>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VideoSegment {
+    pub audio_ms: u64,
+    pub video_ms: u64,
+    pub dur_ms: u64,
 }
 
 #[derive(Debug, Clone)]

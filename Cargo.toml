@@ -11,6 +11,7 @@ directories = "5"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
 egui = "0.31"
 hex = "0.4"
+libloading = "0.8"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 lru = "0.12"
 muda = "0.15"

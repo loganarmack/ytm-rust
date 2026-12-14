@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use super::auth::{AuthCredentials, YTM_ORIGIN};
 use super::parser::{
     parse_browse_response, parse_lyrics_response, parse_next_response, parse_search_suggestions,
-    parse_watch_links,
+    parse_watch_links, parse_watch_video,
 };
 use super::types::{
     AccountProfile, BrowsePage, LikeStatus, LyricsData, NextUpResult, SearchFilter, TrackInfo,
@@ -493,7 +493,8 @@ impl YtmClient {
                 _ => LikeStatus::Indifferent,
             });
         let (artists, album) = parse_watch_links(&json, video_id);
-        Ok(TrackInfo { like, artists, album })
+        let video = parse_watch_video(&json, video_id);
+        Ok(TrackInfo { like, artists, album, video })
     }
 
     pub async fn set_like_status(&self, video_id: &str, status: LikeStatus) -> Result<()> {

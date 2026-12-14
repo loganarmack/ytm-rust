@@ -2,7 +2,7 @@ use serde_json::Value;
 
 use super::types::{
     AlbumSummary, ArtistRef, ArtistSummary, AlbumRef, BrowseItem, BrowsePage, BrowseShelf,
-    LikeStatus, LyricsData, NextUpResult, PlaylistSummary, Track,
+    LikeStatus, LyricsData, NextUpResult, PlaylistSummary, Track, VideoSegment, VideoSource,
 };
 
 pub fn parse_duration_secs(text: &str) -> Option<u64> {
@@ -1241,6 +1241,81 @@ fn page_type_of_endpoint(nav: &Value) -> Option<&str> {
     nav.get("browseEndpoint").and_then(page_type)
 }
 
+fn music_video_type(r: &Value) -> Option<&str> {
+    r.pointer("/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+        .and_then(Value::as_str)
+}
+
+fn is_real_video(kind: Option<&str>) -> bool {
+    matches!(
+        kind,
+        Some("MUSIC_VIDEO_TYPE_OMV") | Some("MUSIC_VIDEO_TYPE_UGC") | Some("MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC")
+    )
+}
+
+/// The music video to show for `video_id`: itself when it is a video,
+/// else its linked video (signed-in watch pages carry it, with timings).
+pub fn parse_watch_video(root: &Value, video_id: &str) -> Option<VideoSource> {
+    fn find_wrapper<'a>(v: &'a Value, vid: &str) -> Option<&'a Value> {
+        match v {
+            Value::Object(map) => {
+                if let Some(w) = map.get("playlistPanelVideoWrapperRenderer") {
+                    if w.pointer("/primaryRenderer/playlistPanelVideoRenderer/videoId").and_then(Value::as_str) == Some(vid) {
+                        return Some(w);
+                    }
+                }
+                map.values().find_map(|x| find_wrapper(x, vid))
+            }
+            Value::Array(items) => items.iter().find_map(|x| find_wrapper(x, vid)),
+            _ => None,
+        }
+    }
+    fn find_item<'a>(v: &'a Value, vid: &str) -> Option<&'a Value> {
+        match v {
+            Value::Object(map) => {
+                if let Some(r) = map.get("playlistPanelVideoRenderer") {
+                    if r.get("videoId").and_then(Value::as_str) == Some(vid) {
+                        return Some(r);
+                    }
+                }
+                map.values().find_map(|x| find_item(x, vid))
+            }
+            Value::Array(items) => items.iter().find_map(|x| find_item(x, vid)),
+            _ => None,
+        }
+    }
+    let own = find_item(root, video_id)?;
+    if is_real_video(music_video_type(own)) {
+        return Some(VideoSource { video_id: video_id.to_string(), segments: Vec::new() });
+    }
+    let wrapper = find_wrapper(root, video_id)?;
+    wrapper.get("counterpart")?.as_array()?.iter().find_map(|c| {
+        let r = c.pointer("/counterpartRenderer/playlistPanelVideoRenderer")?;
+        if !is_real_video(music_video_type(r)) {
+            return None;
+        }
+        let num = |v: &Value, k: &str| {
+            v.get(k).and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
+        };
+        let segments = c
+            .pointer("/segmentMap/segment")
+            .and_then(Value::as_array)
+            .map(|segs| {
+                segs.iter()
+                    .filter_map(|s| {
+                        Some(VideoSegment {
+                            audio_ms: num(s, "primaryVideoStartTimeMilliseconds")?,
+                            video_ms: num(s, "counterpartVideoStartTimeMilliseconds")?,
+                            dur_ms: num(s, "durationMilliseconds")?,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(VideoSource { video_id: r.get("videoId")?.as_str()?.to_string(), segments })
+    })
+}
+
 #[cfg(test)]
 mod lyrics_tests {
     use super::*;
@@ -1256,5 +1331,20 @@ mod lyrics_tests {
         let l = parse_lyrics_response(&root).expect("timed");
         assert_eq!(l.lines, vec!["first", "second"]);
         assert_eq!(l.times_ms, Some(vec![1200, 3400]));
+    }
+
+    #[test]
+    fn finds_linked_music_video_with_timings() {
+        let ty = |t: &str| json!({"watchEndpoint": {"watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": t}}}});
+        let root = json!({"x": [{"playlistPanelVideoWrapperRenderer": {
+            "primaryRenderer": {"playlistPanelVideoRenderer": {"videoId": "song", "navigationEndpoint": ty("MUSIC_VIDEO_TYPE_ATV")}},
+            "counterpart": [{"counterpartRenderer": {"playlistPanelVideoRenderer": {"videoId": "vid", "navigationEndpoint": ty("MUSIC_VIDEO_TYPE_OMV")}},
+                "segmentMap": {"segment": [{"primaryVideoStartTimeMilliseconds": "193", "counterpartVideoStartTimeMilliseconds": "0", "durationMilliseconds": "1000"}]}}]
+        }}]});
+        let v = parse_watch_video(&root, "song").expect("video");
+        assert_eq!(v.video_id, "vid");
+        assert_eq!(v.segments, vec![VideoSegment { audio_ms: 193, video_ms: 0, dur_ms: 1000 }]);
+        let plain = json!({"x": {"playlistPanelVideoRenderer": {"videoId": "s", "navigationEndpoint": ty("MUSIC_VIDEO_TYPE_ATV")}}});
+        assert_eq!(parse_watch_video(&plain, "s"), None);
     }
 }

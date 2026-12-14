@@ -48,6 +48,25 @@ enum NavPage {
     Settings,
 }
 
+/// The music-video view and the mpv player behind it.
+#[derive(Default)]
+struct VideoState {
+    player: Option<crate::video::VideoPlayer>,
+    /// The video fills the main area (in place of the page).
+    open: bool,
+    fullscreen: bool,
+    exit_fullscreen_pending: bool,
+    /// Song whose video is loaded (or being looked up).
+    loaded_for: Option<String>,
+    segments: Vec<crate::ytm::types::VideoSegment>,
+    texture: Option<egui::TextureHandle>,
+    /// Shown instead of a picture ("Loading video…", "no music video").
+    message: Option<String>,
+    paused: Option<bool>,
+    last_seek: Option<Instant>,
+    last_sync: Option<Instant>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LibraryTab {
     Liked,
@@ -95,6 +114,10 @@ enum AppTaskMsg {
     LyricsLoaded(String, Option<LyricsData>),
     AccountVerified(Result<AccountProfile, String>),
     /// The account's rating of a song, fetched when it starts playing.
+    VideoResolved {
+        for_video: String,
+        result: Result<(String, Option<String>), String>,
+    },
     TrackInfoLoaded {
         video_id: String,
         info: crate::ytm::types::TrackInfo,
@@ -163,6 +186,9 @@ pub struct YtmApp {
     /// When the user last rated a song themselves (a fetched rating that was
     /// requested before this must not overwrite their click).
     last_user_rating: Option<(String, Instant)>,
+    /// Music video each song links to (None: it has none), by song id.
+    video_sources: HashMap<String, Option<crate::ytm::types::VideoSource>>,
+    video: VideoState,
     /// Lyric line the lyrics view last scrolled to (follows the song).
     lyrics_follow_line: Option<usize>,
     seeking_value: Option<f64>,
@@ -191,6 +217,8 @@ pub struct YtmApp {
     ytdlp_check_started: bool,
 
     new_playlist_title: String,
+    /// Filters the Playlists / Albums / Artists grid as you type.
+    library_filter: String,
 
     // View-only state
     search_popup_hovered: bool,
@@ -284,6 +312,8 @@ impl YtmApp {
             preloaded: None,
             last_user_rating: None,
             lyrics_follow_line: None,
+            video_sources: HashMap::new(),
+            video: VideoState::default(),
             seeking_value: None,
             last_smtc_video_id: None,
             last_smtc_playing: None,
@@ -303,6 +333,7 @@ impl YtmApp {
             last_session_refresh: None,
             ytdlp_check_started: false,
             new_playlist_title: String::new(),
+            library_filter: String::new(),
             search_popup_hovered: false,
             focus_search: false,
             dismissed_error: None,
@@ -319,6 +350,162 @@ impl YtmApp {
             app.verify_saved_account();
         }
         app
+    }
+
+    // ── Video ──────────────────────────────────────────────────────────
+
+    /// The music video for the song playing now, if YouTube links one.
+    fn current_video_source(&self) -> Option<crate::ytm::types::VideoSource> {
+        let t = self.current_track()?;
+        self.video_sources.get(&t.video_id).cloned().flatten()
+    }
+
+    /// Show or hide the video view (mpv is loaded the first time).
+    fn toggle_video(&mut self, ctx: &egui::Context) {
+        if self.video.open {
+            self.close_video();
+            return;
+        }
+        if self.video.player.is_none() {
+            match crate::video::VideoPlayer::new(ctx.clone()) {
+                Ok(p) => self.video.player = Some(p),
+                Err(e) => {
+                    tracing::warn!("Video unavailable: {e:#}");
+                    self.set_toast(format!("Video unavailable: {e}"));
+                    return;
+                }
+            }
+        }
+        self.video.open = true;
+    }
+
+    fn close_video(&mut self) {
+        if !self.video.open {
+            return;
+        }
+        self.video.open = false;
+        if self.video.fullscreen {
+            self.video.fullscreen = false;
+            self.video.exit_fullscreen_pending = true;
+        }
+        self.unload_video();
+    }
+
+    fn unload_video(&mut self) {
+        if let Some(p) = self.video.player.as_mut() {
+            p.stop();
+        }
+        self.video.loaded_for = None;
+        self.video.segments.clear();
+        self.video.texture = None;
+        self.video.message = None;
+        self.video.paused = None;
+    }
+
+    fn set_video_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        self.video.fullscreen = on;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+    }
+
+    fn on_video_resolved(&mut self, for_video: String, result: Result<(String, Option<String>), String>) {
+        if self.video.loaded_for.as_deref() != Some(for_video.as_str()) || !self.video.open {
+            return;
+        }
+        match result {
+            Ok((url, ua)) => {
+                let snap = self.audio.snapshot();
+                let start = crate::video::audio_to_video_secs(&self.video.segments, snap.position_secs);
+                let paused = snap.status != PlaybackStatus::Playing;
+                if let Some(p) = self.video.player.as_mut() {
+                    p.load(url, ua, start, paused);
+                }
+                self.video.paused = Some(paused);
+                self.video.last_seek = Some(Instant::now());
+                self.video.message = None;
+            }
+            Err(e) => {
+                tracing::warn!("Couldn't load the video: {e}");
+                self.video.message = Some("Couldn't load the video".to_string());
+            }
+        }
+    }
+
+    /// Load the right video for the song playing and keep it in step with
+    /// the audio, which stays the clock (the video only nudges its speed,
+    /// or jumps when it is far off).
+    fn maintain_video(&mut self, ctx: &egui::Context, snap: &AudioSnapshotCopy) {
+        if self.video.exit_fullscreen_pending {
+            self.video.exit_fullscreen_pending = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+        if !self.video.open || self.video.player.is_none() {
+            return;
+        }
+        let Some(track_id) = self.current_track().map(|t| t.video_id.clone()) else {
+            if self.video.loaded_for.is_some() {
+                self.unload_video();
+            }
+            return;
+        };
+        if self.video.loaded_for.as_deref() != Some(track_id.as_str()) {
+            // Wait until the watch page said whether there is a video.
+            let Some(source) = self.video_sources.get(&track_id).cloned() else { return };
+            self.unload_video();
+            self.video.loaded_for = Some(track_id.clone());
+            match source {
+                Some(src) => {
+                    self.video.segments = src.segments.clone();
+                    self.video.message = Some("Loading video…".to_string());
+                    let client = self.client.clone();
+                    let tx = self.tx.clone();
+                    self.rt.spawn(async move {
+                        let result = crate::ytm::stream::resolve_video_stream(&client, &src.video_id)
+                            .await
+                            .map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(AppTaskMsg::VideoResolved { for_video: track_id, result });
+                    });
+                }
+                None => self.video.message = Some("This song has no music video".to_string()),
+            }
+            return;
+        }
+
+        let player = self.video.player.as_mut().unwrap();
+        if let Some(img) = player.take_frame() {
+            match self.video.texture.as_mut() {
+                Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                None => self.video.texture = Some(ctx.load_texture("video", img, egui::TextureOptions::LINEAR)),
+            }
+        }
+        if let Some(err) = player.error() {
+            if self.video.message.is_none() && self.video.texture.is_none() {
+                self.video.message = Some(format!("Couldn't play the video ({err})"));
+            }
+        }
+        let playing = snap.status == PlaybackStatus::Playing;
+        if self.video.paused != Some(!playing) {
+            player.set_paused(!playing);
+            self.video.paused = Some(!playing);
+        }
+        let Some(vpos) = player.position() else { return };
+        if self.video.last_seek.is_some_and(|t| t.elapsed() < Duration::from_millis(1200))
+            || self.video.last_sync.is_some_and(|t| t.elapsed() < Duration::from_millis(150))
+        {
+            return;
+        }
+        self.video.last_sync = Some(Instant::now());
+        let target = crate::video::audio_to_video_secs(&self.video.segments, snap.position_secs);
+        let drift = vpos - target;
+        if drift.abs() > 0.5 {
+            player.seek(target);
+            player.set_speed(1.0);
+            self.video.last_seek = Some(Instant::now());
+        } else if playing && drift.abs() > 0.04 {
+            player.set_speed((1.0 - drift * 0.8).clamp(0.9, 1.1));
+        } else {
+            player.set_speed(1.0);
+        }
+        ctx.request_repaint_after(Duration::from_millis(150));
     }
 
     fn set_toast(&mut self, msg: impl Into<String>) {
@@ -339,6 +526,7 @@ impl YtmApp {
     }
 
     fn navigate_to(&mut self, target: NavPage) {
+        self.close_video();
         if self.page != target {
             self.nav_history.push(self.page.clone());
             self.page = target.clone();
@@ -359,6 +547,10 @@ impl YtmApp {
     }
 
     fn navigate_back(&mut self) {
+        if self.video.open {
+            self.close_video();
+            return;
+        }
         if let Some(prev) = self.nav_history.pop() {
             self.page = prev;
         }
@@ -658,7 +850,11 @@ impl YtmApp {
                 Ok(info) => {
                     let _ = tx.send(AppTaskMsg::TrackInfoLoaded { video_id, info, requested_at });
                 }
-                Err(e) => tracing::debug!("Track info unavailable: {e}"),
+                Err(e) => {
+                    tracing::debug!("Track info unavailable: {e}");
+                    let info = crate::ytm::types::TrackInfo::default();
+                    let _ = tx.send(AppTaskMsg::TrackInfoLoaded { video_id, info, requested_at });
+                }
             }
         });
     }
@@ -1051,11 +1247,13 @@ impl YtmApp {
                         }
                     }
                 }
+                AppTaskMsg::VideoResolved { for_video, result } => self.on_video_resolved(for_video, result),
                 AppTaskMsg::TrackInfoLoaded { video_id, info, requested_at } => {
                     let user_rated_since = self
                         .last_user_rating
                         .as_ref()
                         .is_some_and(|(v, t)| *v == video_id && *t >= requested_at);
+                    self.video_sources.insert(video_id.clone(), info.video.clone());
                     if let (Some(status), false) = (info.like, user_rated_since) {
                         self.apply_like_locally(&video_id, status);
                     }
@@ -1205,6 +1403,9 @@ impl YtmApp {
         });
         if space {
             self.toggle_play_pause(snap.status);
+        }
+        if self.video.fullscreen && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.set_video_fullscreen(ctx, false);
         }
         if right {
             if ctrl {
@@ -1409,6 +1610,7 @@ impl eframe::App for YtmApp {
         self.preload_upcoming(&snap);
         self.maintain_session();
         self.maintain_yt_dlp();
+        self.maintain_video(ctx, &snap);
 
         if matches!(snap.status, PlaybackStatus::Playing | PlaybackStatus::Loading) {
             ctx.request_repaint_after(Duration::from_millis(250));

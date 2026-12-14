@@ -939,6 +939,9 @@ impl YtmApp {
                 (LibraryTab::History, "History"),
             ] {
                 if chip(ui, label, self.library_tab == tab).clicked() {
+                    if self.library_tab != tab {
+                        self.library_filter.clear();
+                    }
                     self.library_tab = tab;
                     self.ensure_library_loaded();
                 }
@@ -946,8 +949,46 @@ impl YtmApp {
         });
         ui.add_space(14.0);
 
-        if self.library_tab == LibraryTab::Playlists {
+        let grid_tab = matches!(self.library_tab, LibraryTab::Playlists | LibraryTab::Albums | LibraryTab::Artists);
+        if grid_tab {
             ui.horizontal(|ui| {
+                let hint = match self.library_tab {
+                    LibraryTab::Playlists => "Filter playlists",
+                    LibraryTab::Albums => "Filter albums",
+                    _ => "Filter artists",
+                };
+                egui::Frame::NONE
+                    .fill(BG_ELEVATED)
+                    .corner_radius(CornerRadius::same(RADIUS_MD))
+                    .inner_margin(egui::Margin::symmetric(12, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                            paint_icon(ui.painter(), ir, Icon::Search, TEXT_MUTED);
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.library_filter)
+                                    .id(Id::new("library_filter"))
+                                    .frame(false)
+                                    .margin(egui::Margin::symmetric(0, 6))
+                                    .hint_text(RichText::new(hint).color(TEXT_MUTED))
+                                    .desired_width(220.0),
+                            );
+                            if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                self.library_filter.clear();
+                            }
+                            if !self.library_filter.is_empty() {
+                                let cr = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                                paint_icon(ui.painter(), cr.0.shrink(3.0), Icon::Close, TEXT_SECONDARY);
+                                if cr.1.on_hover_text("Clear").clicked() {
+                                    self.library_filter.clear();
+                                }
+                            }
+                        });
+                    });
+                if self.library_tab != LibraryTab::Playlists {
+                    return;
+                }
+                ui.add_space(12.0);
                 egui::Frame::NONE
                     .fill(BG_ELEVATED)
                     .corner_radius(CornerRadius::same(RADIUS_MD))
@@ -1041,9 +1082,33 @@ impl YtmApp {
                     self.track_row(ui, t, i, &page.tracks, playing);
                 }
             } else if matches!(self.library_tab, LibraryTab::Playlists | LibraryTab::Albums | LibraryTab::Artists) {
-                let items: Vec<BrowseItem> = page.shelves.iter().flat_map(|s| s.items.iter().cloned()).collect();
+                let needle = self.library_filter.trim().to_lowercase();
+                let matches = |text: &str| text.to_lowercase().contains(&needle);
+                let items: Vec<BrowseItem> = page
+                    .shelves
+                    .iter()
+                    .flat_map(|s| s.items.iter().cloned())
+                    .filter(|item| {
+                        needle.is_empty()
+                            || match item {
+                                BrowseItem::Playlist(p) => matches(&p.title),
+                                BrowseItem::Album(a) => matches(&a.title) || a.artist.as_deref().is_some_and(matches),
+                                BrowseItem::Artist(a) => matches(&a.name),
+                                BrowseItem::Track(t) => matches(&t.title) || matches(&t.artists_display()),
+                            }
+                    })
+                    .collect();
                 ui.add_space(4.0);
-                self.card_grid(ui, &items);
+                if items.is_empty() && !needle.is_empty() {
+                    ui.add_space(24.0);
+                    ui.label(
+                        RichText::new(format!("Nothing matches \u{201c}{}\u{201d}", self.library_filter.trim()))
+                            .font(regular(14.0))
+                            .color(TEXT_SECONDARY),
+                    );
+                } else {
+                    self.card_grid(ui, &items);
+                }
             } else {
                 self.browse_page(ui, &page, true, playing);
             }
@@ -1494,6 +1559,18 @@ impl YtmApp {
                             }
                         }
                     }
+                    let has_video = self.current_video_source().is_some();
+                    let v_color = if self.video.open {
+                        ACCENT
+                    } else if has_video {
+                        TEXT_SECONDARY
+                    } else {
+                        TEXT_MUTED
+                    };
+                    let v_tip = if has_video || self.video.open { "Video" } else { "Video (none for this song)" };
+                    if icon_button(ui, Icon::Video, 36.0, v_color).on_hover_text(v_tip).clicked() {
+                        self.toggle_video(ui.ctx());
+                    }
                     let q_on = self.drawer_open && self.drawer_tab == RightDrawerTab::Queue;
                     if icon_button(ui, Icon::Queue, 36.0, if q_on { ACCENT } else { TEXT_SECONDARY }).on_hover_text("Queue").clicked() {
                         if q_on {
@@ -1671,6 +1748,51 @@ impl YtmApp {
             self.empty_state(ui, Icon::Lyrics, "No song playing", "Lyrics show up here while you listen.");
         } else {
             self.empty_state(ui, Icon::Lyrics, "No lyrics", "Lyrics aren't available for this song.");
+        }
+    }
+
+    /// The video (letterboxed by mpv into exactly this area), or a message
+    /// over the cover art while there is no picture.
+    fn video_surface(&mut self, ui: &mut egui::Ui, fullscreen: bool) {
+        let rect = ui.available_rect_before_wrap();
+        let resp = ui.allocate_rect(rect, Sense::click());
+        let ppp = ui.ctx().pixels_per_point();
+        if let Some(p) = self.video.player.as_mut() {
+            p.set_size((rect.width() * ppp) as u32, (rect.height() * ppp) as u32);
+        }
+        let painter = ui.painter_at(rect);
+        let radius = if fullscreen { 0 } else { 12 };
+        painter.rect_filled(rect, CornerRadius::same(radius), Color32::BLACK);
+        if let (Some(tex), None) = (&self.video.texture, &self.video.message) {
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            painter.image(tex.id(), rect, uv, Color32::WHITE);
+        } else {
+            let thumb = self.current_track().and_then(|t| t.thumbnail_url.clone());
+            let side = (rect.height() * 0.45).min(rect.width() * 0.6).min(320.0);
+            let art = Rect::from_center_size(rect.center() - vec2(0.0, 24.0), Vec2::splat(side));
+            self.paint_art(ui, thumb.as_deref(), art, 10);
+            let msg = self.video.message.clone().unwrap_or_else(|| "Loading video…".to_string());
+            painter.text(
+                pos2(rect.center().x, art.bottom() + 28.0),
+                Align2::CENTER_CENTER,
+                msg,
+                regular(14.0),
+                TEXT_SECONDARY,
+            );
+        }
+        // Full-screen button (bottom right), and double-click toggles it.
+        let br = Rect::from_center_size(rect.right_bottom() - vec2(30.0, 30.0), Vec2::splat(36.0));
+        let hovered = ui.rect_contains_pointer(rect);
+        if hovered || !fullscreen {
+            let fs = self.icon_at(ui, br, Id::new("video_fs"), Icon::Fullscreen, Color32::from_white_alpha(220));
+            if fs.on_hover_text(if fullscreen { "Exit full screen (Esc)" } else { "Full screen" }).clicked() {
+                let ctx = ui.ctx().clone();
+                self.set_video_fullscreen(&ctx, !fullscreen);
+            }
+        }
+        if resp.double_clicked() {
+            let ctx = ui.ctx().clone();
+            self.set_video_fullscreen(&ctx, !fullscreen);
         }
     }
 
@@ -1932,6 +2054,13 @@ impl YtmApp {
 
     pub(super) fn render(&mut self, ctx: &egui::Context, snap: &AudioSnapshotCopy) {
         let playing = snap.status == PlaybackStatus::Playing;
+        if self.video.fullscreen {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(Color32::BLACK))
+                .show(ctx, |ui| self.video_surface(ui, true));
+            self.toast(ctx, snap);
+            return;
+        }
         self.window_resize_edges(ctx);
         self.sidebar(ctx, snap);
         self.player_bar(ctx, snap);
@@ -1943,6 +2072,15 @@ impl YtmApp {
             .frame(egui::Frame::NONE.fill(BG_CANVAS))
             .show(ctx, |ui| {
                 self.top_bar(ui);
+                if self.video.open {
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin { left: PAGE_PAD as i8, right: PAGE_PAD as i8, top: 8, bottom: 24 })
+                        .show(ui, |ui| {
+                            ui.set_min_size(ui.available_size());
+                            self.video_surface(ui, false);
+                        });
+                    return;
+                }
                 let page = self.page.clone();
                 let salt = format!("page_scroll_{page:?}");
                 egui::ScrollArea::vertical()

@@ -45,6 +45,8 @@ pub enum Icon {
     Radio,
     Note,
     Logout,
+    Video,
+    Fullscreen,
 }
 
 /// Paint `icon` into `rect`, drawing in a 0..1 unit square scaled to the rect.
@@ -188,6 +190,21 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             fill(&[(0.3, 0.68), (0.44, 0.68), (0.3, 0.84)]);
             line(&[(0.3, 0.38), (0.7, 0.38)]);
             line(&[(0.3, 0.52), (0.58, 0.52)]);
+        }
+        Icon::Video => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(0.12, 0.24), p(0.88, 0.76)),
+                CornerRadius::same((s * 0.1) as u8),
+                st,
+                egui::StrokeKind::Middle,
+            );
+            fill(&[(0.43, 0.37), (0.43, 0.63), (0.64, 0.5)]);
+        }
+        Icon::Fullscreen => {
+            line(&[(0.2, 0.4), (0.2, 0.2), (0.4, 0.2)]);
+            line(&[(0.6, 0.2), (0.8, 0.2), (0.8, 0.4)]);
+            line(&[(0.8, 0.6), (0.8, 0.8), (0.6, 0.8)]);
+            line(&[(0.4, 0.8), (0.2, 0.8), (0.2, 0.6)]);
         }
         Icon::Plus => {
             line(&[(0.5, 0.2), (0.5, 0.8)]);
