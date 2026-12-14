@@ -1318,7 +1318,32 @@ impl YtmApp {
                     let tx = art.right() + 14.0;
                     let tw = left.right() - tx - 78.0;
                     paint_truncated(ui, pos2(tx, left.center().y - 20.0), &track.title, semibold(14.5), TEXT_PRIMARY, tw);
-                    paint_truncated(ui, pos2(tx, left.center().y + 2.0), &track.artists_display(), regular(13.0), TEXT_SECONDARY, tw);
+                    // Cover → album page; artist line → (first linked) artist page.
+                    if let Some(alb) = track.album.as_ref().filter(|a| a.browse_id.is_some()) {
+                        let r = ui.interact(art, Id::new("pb_art"), Sense::click());
+                        if r.on_hover_text(format!("Go to {}", alb.title)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            self.navigate_to(NavPage::Detail { title: alb.title.clone(), browse_id: alb.browse_id.clone().unwrap_or_default() });
+                        }
+                    }
+                    let artist_rect = Rect::from_min_size(pos2(tx, left.center().y + 2.0), vec2(tw, 18.0));
+                    let artist_link = track.artists.iter().find(|a| a.browse_id.is_some()).cloned();
+                    let artist_resp = artist_link
+                        .as_ref()
+                        .map(|_| ui.interact(artist_rect, Id::new("pb_artist"), Sense::click()));
+                    let hovered = artist_resp.as_ref().is_some_and(|r| r.hovered());
+                    paint_truncated(
+                        ui,
+                        pos2(tx, left.center().y + 2.0),
+                        &track.artists_display(),
+                        regular(13.0),
+                        if hovered { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                        tw,
+                    );
+                    if let (Some(ar), Some(resp)) = (artist_link, artist_resp) {
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            self.navigate_to(NavPage::Detail { title: ar.name.clone(), browse_id: ar.browse_id.unwrap_or_default() });
+                        }
+                    }
 
                     let liked = track.like_status == LikeStatus::Like;
                     let disliked = track.like_status == LikeStatus::Dislike;
@@ -1625,6 +1650,8 @@ impl YtmApp {
     fn lyrics_view(&mut self, ui: &mut egui::Ui) {
         if self.loading_lyrics {
             Self::loading_block(ui);
+        } else if let Some(lyr) = self.lyrics_data.clone().filter(|l| l.times_ms.is_some()) {
+            self.synced_lyrics(ui, &lyr);
         } else if let Some(ref lyr) = self.lyrics_data {
             ensure_script_fonts(ui.ctx(), &lyr.lines.join(""));
             ui.add_space(4.0);
@@ -1644,6 +1671,48 @@ impl YtmApp {
             self.empty_state(ui, Icon::Lyrics, "No song playing", "Lyrics show up here while you listen.");
         } else {
             self.empty_state(ui, Icon::Lyrics, "No lyrics", "Lyrics aren't available for this song.");
+        }
+    }
+
+    /// Time-synced lyrics: past lines dim, the current line bright, upcoming
+    /// lines in between; follows the song, and a click seeks to that line.
+    fn synced_lyrics(&mut self, ui: &mut egui::Ui, lyr: &LyricsData) {
+        let times = lyr.times_ms.as_deref().unwrap_or_default();
+        let snap = self.audio.snapshot();
+        // A little ahead, so a line lights up as it's sung, not after.
+        let pos_ms = (snap.position_secs * 1000.0) as u64 + 150;
+        let current = times.iter().rposition(|&t| t <= pos_ms);
+        ensure_script_fonts(ui.ctx(), &lyr.lines.join(""));
+        ui.add_space(8.0);
+        let mut seek_to = None;
+        for (i, line) in lyr.lines.iter().enumerate() {
+            let text = if line.trim().is_empty() { "♪" } else { line.as_str() };
+            let (color, font) = match current {
+                Some(c) if c == i => (TEXT_PRIMARY, bold(19.0)),
+                Some(c) if i < c => (TEXT_MUTED, semibold(17.0)),
+                _ => (TEXT_SECONDARY, semibold(17.0)),
+            };
+            let resp = ui.add(egui::Label::new(RichText::new(text).font(font).color(color)).wrap().sense(Sense::click()));
+            if Some(i) == current && self.lyrics_follow_line != Some(i) {
+                self.lyrics_follow_line = Some(i);
+                resp.scroll_to_me(Some(Align::Center));
+            }
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                seek_to = times.get(i).copied();
+            }
+            ui.add_space(8.0);
+        }
+        if let Some(ref src) = lyr.source {
+            ui.add_space(12.0);
+            ui.label(RichText::new(src).font(regular(11.5)).color(TEXT_MUTED));
+        }
+        ui.add_space(ui.available_height().max(120.0));
+        if let Some(ms) = seek_to {
+            self.audio.seek(Duration::from_millis(ms));
+            self.lyrics_follow_line = None;
+        }
+        if snap.status == PlaybackStatus::Playing {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
     }
 
@@ -1760,8 +1829,28 @@ impl YtmApp {
                     });
                 });
                 ui.add_space(4.0);
-                ui.label(RichText::new("Paste the Cookie header from a signed-in music.youtube.com tab.").font(regular(13.5)).color(TEXT_SECONDARY));
-                ui.add_space(14.0);
+                ui.label(
+                    RichText::new("Sign in with your Google account in a separate Edge window. It closes by itself when you're done.")
+                        .font(regular(13.5))
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if self.browser_signin.is_some() {
+                        ui.add(egui::Spinner::new().size(18.0));
+                        ui.label(RichText::new("Waiting for you to sign in…").font(regular(13.5)).color(TEXT_PRIMARY));
+                        if pill_button(ui, None, "Cancel", PillStyle::Ghost).clicked() {
+                            self.cancel_browser_signin();
+                        }
+                    } else if pill_button(ui, Some(Icon::Artist), "Sign in with Google", PillStyle::Primary).clicked() {
+                        self.start_browser_signin();
+                    }
+                });
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(RichText::new("Or paste a cookie").font(semibold(14.0)).color(TEXT_PRIMARY));
+                ui.add_space(8.0);
                 for (n, step) in [
                     "Open music.youtube.com in your browser and sign in",
                     "Press F12 → Network, then click any request to music.youtube.com",
@@ -1784,14 +1873,23 @@ impl YtmApp {
                     .corner_radius(CornerRadius::same(RADIUS_MD))
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.cookie_draft)
-                                .frame(false)
-                                .desired_rows(5)
-                                .desired_width(f32::INFINITY)
-                                .font(egui::FontId::monospace(12.0))
-                                .hint_text(RichText::new("SAPISID=…; __Secure-3PAPISID=…; …").color(TEXT_MUTED)),
-                        );
+                        // A real cookie is thousands of characters: keep the
+                        // box a fixed size and scroll inside it, so the buttons
+                        // below never get pushed off screen.
+                        egui::ScrollArea::vertical()
+                            .id_salt("cookie_paste")
+                            .max_height(72.0)
+                            .min_scrolled_height(72.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.cookie_draft)
+                                        .frame(false)
+                                        .desired_rows(4)
+                                        .desired_width(f32::INFINITY)
+                                        .font(egui::FontId::monospace(12.0))
+                                        .hint_text(RichText::new("SAPISID=…; __Secure-3PAPISID=…; …").color(TEXT_MUTED)),
+                                );
+                            });
                     });
                 if let Some(ref status) = self.auth_status_msg {
                     ui.add_space(8.0);
@@ -1799,7 +1897,7 @@ impl YtmApp {
                 }
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
-                    if pill_button(ui, None, "Verify & save", PillStyle::Primary).clicked() && !self.verifying_auth {
+                    if pill_button(ui, None, "Verify & save", PillStyle::Secondary).clicked() && !self.verifying_auth {
                         if self.client.set_cookie_header(Some(&self.cookie_draft)) {
                             self.config.cookie_header = self.client.auth_snapshot().map(|c| c.cookie_header);
                             self.save_config();

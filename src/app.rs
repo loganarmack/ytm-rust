@@ -77,6 +77,8 @@ enum AppTaskMsg {
     LikedMore { seq: u64, page: BrowsePage },
     /// A play was reported to YouTube Music history.
     PlayRecorded,
+    /// Result of "Sign in with Google" (a cookie header, or why it stopped).
+    BrowserSignIn(Result<String, String>),
     SessionRefreshed(Result<Option<crate::ytm::client::SessionStatus>, String>),
     YtDlpUpdated(Result<String, String>),
     DetailLoaded {
@@ -93,9 +95,9 @@ enum AppTaskMsg {
     LyricsLoaded(String, Option<LyricsData>),
     AccountVerified(Result<AccountProfile, String>),
     /// The account's rating of a song, fetched when it starts playing.
-    LikeStatusLoaded {
+    TrackInfoLoaded {
         video_id: String,
-        status: LikeStatus,
+        info: crate::ytm::types::TrackInfo,
         requested_at: Instant,
     },
     LikeUpdated {
@@ -161,6 +163,8 @@ pub struct YtmApp {
     /// When the user last rated a song themselves (a fetched rating that was
     /// requested before this must not overwrite their click).
     last_user_rating: Option<(String, Instant)>,
+    /// Lyric line the lyrics view last scrolled to (follows the song).
+    lyrics_follow_line: Option<usize>,
     seeking_value: Option<f64>,
     last_smtc_video_id: Option<String>,
     last_smtc_playing: Option<bool>,
@@ -181,6 +185,8 @@ pub struct YtmApp {
     verifying_auth: bool,
     /// YouTube no longer accepts the saved cookie: show the re-sign-in banner.
     session_expired: bool,
+    /// Set while the Edge sign-in window is open; storing `true` closes it.
+    browser_signin: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     last_session_refresh: Option<Instant>,
     ytdlp_check_started: bool,
 
@@ -277,6 +283,7 @@ impl YtmApp {
             generation_counter: 0,
             preloaded: None,
             last_user_rating: None,
+            lyrics_follow_line: None,
             seeking_value: None,
             last_smtc_video_id: None,
             last_smtc_playing: None,
@@ -292,6 +299,7 @@ impl YtmApp {
             auth_status_msg: None,
             verifying_auth: false,
             session_expired: false,
+            browser_signin: None,
             last_session_refresh: None,
             ytdlp_check_started: false,
             new_playlist_title: String::new(),
@@ -498,6 +506,38 @@ impl YtmApp {
         });
     }
 
+    /// Open Edge with the app's own profile for a normal Google sign-in, and
+    /// pick up the YouTube cookies when it's done.
+    pub(super) fn start_browser_signin(&mut self) {
+        if self.browser_signin.is_some() {
+            return;
+        }
+        let profile = match AppConfig::data_dir() {
+            Ok(d) => d.join("signin-browser"),
+            Err(e) => {
+                self.auth_status_msg = Some(format!("Google sign-in unavailable: {e}"));
+                return;
+            }
+        };
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.browser_signin = Some(std::sync::Arc::clone(&cancel));
+        self.auth_status_msg = Some("Sign in to Google in the Edge window that just opened…".into());
+        let tx = self.tx.clone();
+        std::thread::Builder::new()
+            .name("ytm-browser-signin".into())
+            .spawn(move || {
+                let res = crate::desktop::browser_signin::sign_in(&profile, cancel).map_err(|e| e.to_string());
+                let _ = tx.send(AppTaskMsg::BrowserSignIn(res));
+            })
+            .ok();
+    }
+
+    pub(super) fn cancel_browser_signin(&mut self) {
+        if let Some(c) = self.browser_signin.take() {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     fn verify_saved_account(&mut self) {
         self.verifying_auth = true;
         let client = self.client.clone();
@@ -595,28 +635,30 @@ impl YtmApp {
         self.seeking_value = None;
         self.lyrics_browse_id = None;
         self.lyrics_data = None;
+        self.lyrics_follow_line = None;
         self.lyrics_for_video = Some(track.video_id.clone());
         if let Some(ref tray) = self.tray {
             tray.set_tooltip(&format!("{} — {}", track.title, track.artists_display()));
         }
-        self.fetch_like_status(track.video_id.clone());
+        self.fetch_track_info(track.video_id.clone());
     }
 
-    /// Ask YouTube whether the account has liked this song, so the heart is
-    /// filled even when the list it came from didn't say.
-    fn fetch_like_status(&self, video_id: String) {
-        if !self.client.is_authenticated() {
+    /// Ask YouTube about the song that just started: whether the account has
+    /// liked it (fills the heart) and its artist/album links (for songs whose
+    /// list didn't carry them, so the player bar can link to them).
+    fn fetch_track_info(&self, video_id: String) {
+        if self.dev_shot.is_some() && !self.client.is_authenticated() {
             return;
         }
         let client = self.client.clone();
         let tx = self.tx.clone();
         let requested_at = Instant::now();
         self.rt.spawn(async move {
-            match client.fetch_like_status(&video_id).await {
-                Ok(status) => {
-                    let _ = tx.send(AppTaskMsg::LikeStatusLoaded { video_id, status, requested_at });
+            match client.fetch_track_info(&video_id).await {
+                Ok(info) => {
+                    let _ = tx.send(AppTaskMsg::TrackInfoLoaded { video_id, info, requested_at });
                 }
-                Err(e) => tracing::debug!("Like status unavailable: {e}"),
+                Err(e) => tracing::debug!("Track info unavailable: {e}"),
             }
         });
     }
@@ -849,6 +891,22 @@ impl YtmApp {
                         self.search_suggestions = list;
                     }
                 }
+                AppTaskMsg::BrowserSignIn(res) => {
+                    self.browser_signin = None;
+                    match res {
+                        Ok(cookie) => {
+                            if self.client.set_cookie_header(Some(&cookie)) {
+                                self.config.cookie_header = self.client.auth_snapshot().map(|c| c.cookie_header);
+                                self.save_config();
+                                self.auth_status_msg = Some("Verifying account…".to_string());
+                                self.verify_saved_account();
+                            } else {
+                                self.auth_status_msg = Some("Signed in, but YouTube's cookies were incomplete. Try again.".into());
+                            }
+                        }
+                        Err(e) => self.auth_status_msg = Some(format!("Google sign-in didn't finish: {e}")),
+                    }
+                }
                 AppTaskMsg::SessionRefreshed(res) => match res {
                     Ok(Some(status)) => {
                         if let Some(cookie) = status.updated_cookie {
@@ -993,13 +1051,21 @@ impl YtmApp {
                         }
                     }
                 }
-                AppTaskMsg::LikeStatusLoaded { video_id, status, requested_at } => {
+                AppTaskMsg::TrackInfoLoaded { video_id, info, requested_at } => {
                     let user_rated_since = self
                         .last_user_rating
                         .as_ref()
                         .is_some_and(|(v, t)| *v == video_id && *t >= requested_at);
-                    if !user_rated_since {
+                    if let (Some(status), false) = (info.like, user_rated_since) {
                         self.apply_like_locally(&video_id, status);
+                    }
+                    for t in self.queue.iter_mut().filter(|t| t.video_id == video_id) {
+                        if !info.artists.is_empty() && !t.artists.iter().any(|a| a.browse_id.is_some()) {
+                            t.artists = info.artists.clone();
+                        }
+                        if info.album.is_some() && !t.album.as_ref().is_some_and(|a| a.browse_id.is_some()) {
+                            t.album = info.album.clone();
+                        }
                     }
                 }
                 AppTaskMsg::LikeUpdated {
@@ -1313,6 +1379,15 @@ impl YtmApp {
 }
 
 impl eframe::App for YtmApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Don't leave a sign-in browser window behind: the sign-in thread
+        // checks this flag every ~1.5 s and closes the browser.
+        if self.browser_signin.is_some() {
+            self.cancel_browser_signin();
+            std::thread::sleep(Duration::from_millis(2000));
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_window_lifecycle(ctx);
         self.poll_background(ctx);

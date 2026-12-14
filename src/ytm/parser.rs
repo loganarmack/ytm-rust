@@ -1017,7 +1017,34 @@ pub fn parse_next_response(root: &Value) -> NextUpResult {
     }
 }
 
+/// Time-synced lyrics (as served to the Android YouTube Music app).
+fn parse_timed_lyrics(model: &Value) -> Option<LyricsData> {
+    let data = model.pointer("/lyricsData/timedLyricsData")?.as_array()?;
+    let mut lines = Vec::new();
+    let mut times = Vec::new();
+    for l in data {
+        let text = l.get("lyricLine").and_then(Value::as_str).unwrap_or("").to_string();
+        let start = l.pointer("/cueRange/startTimeMilliseconds").and_then(|v| {
+            v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })?;
+        lines.push(text);
+        times.push(start);
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let source = model
+        .pointer("/lyricsData/sourceMessage")
+        .and_then(|v| v.as_str().map(str::to_string).or_else(|| runs_text(v)));
+    Some(LyricsData { lines, source, times_ms: Some(times) })
+}
+
 pub fn parse_lyrics_response(root: &Value) -> Option<LyricsData> {
+    if let Some(model) = root.pointer("/contents/elementRenderer/newElement/type/componentType/model/timedLyricsModel") {
+        if let Some(l) = parse_timed_lyrics(model) {
+            return Some(l);
+        }
+    }
     if let Some(contents) = root
         .pointer("/contents/sectionListRenderer/contents")
         .and_then(Value::as_array)
@@ -1027,25 +1054,12 @@ pub fn parse_lyrics_response(root: &Value) -> Option<LyricsData> {
                 if let Some(desc) = shelf.get("description").and_then(runs_text) {
                     let source = shelf.get("footer").and_then(runs_text);
                     let lines = desc.lines().map(str::to_string).collect();
-                    return Some(LyricsData { lines, source });
+                    return Some(LyricsData { lines, source, times_ms: None });
                 }
             }
-            if let Some(timed) = entry.get("elementRenderer") {
-                // Fallback if timed lyrics arrive in elementRenderer
-                if let Some(runs) = timed
-                    .pointer("/newElement/type/componentType/model/timedLyricsModel/lyricsData/timedLyricsData")
-                    .and_then(Value::as_array)
-                {
-                    let lines: Vec<String> = runs
-                        .iter()
-                        .filter_map(|l| l.get("lyricLine").and_then(Value::as_str).map(str::to_string))
-                        .collect();
-                    if !lines.is_empty() {
-                        return Some(LyricsData {
-                            lines,
-                            source: Some("YouTube Music Timed Lyrics".to_string()),
-                        });
-                    }
+            if let Some(model) = entry.pointer("/elementRenderer/newElement/type/componentType/model/timedLyricsModel") {
+                if let Some(l) = parse_timed_lyrics(model) {
+                    return Some(l);
                 }
             }
         }
@@ -1181,5 +1195,66 @@ mod tests {
         assert_eq!(page.tracks.len(), 1);
         assert_eq!(page.tracks[0].video_id, "abc12345678");
         assert_eq!(page.tracks[0].duration_secs, Some(195));
+    }
+}
+
+/// The watch-page ("next") entry for `video_id`: its linked artists and album.
+pub fn parse_watch_links(root: &Value, video_id: &str) -> (Vec<ArtistRef>, Option<AlbumRef>) {
+    fn find<'a>(v: &'a Value, vid: &str) -> Option<&'a Value> {
+        match v {
+            Value::Object(map) => {
+                if let Some(r) = map.get("playlistPanelVideoRenderer") {
+                    if r.get("videoId").and_then(Value::as_str) == Some(vid) {
+                        return Some(r);
+                    }
+                }
+                map.values().find_map(|x| find(x, vid))
+            }
+            Value::Array(items) => items.iter().find_map(|x| find(x, vid)),
+            _ => None,
+        }
+    }
+    let Some(r) = find(root, video_id) else { return (Vec::new(), None) };
+    let mut artists = Vec::new();
+    let mut album = None;
+    for run in r.pointer("/longBylineText/runs").and_then(Value::as_array).into_iter().flatten() {
+        let (Some(text), Some(id)) = (
+            run.get("text").and_then(Value::as_str),
+            run.pointer("/navigationEndpoint/browseEndpoint/browseId").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        match run.get("navigationEndpoint").and_then(page_type_of_endpoint) {
+            Some("MUSIC_PAGE_TYPE_ARTIST") | Some("MUSIC_PAGE_TYPE_USER_CHANNEL") => {
+                artists.push(ArtistRef { name: text.to_string(), browse_id: Some(id.to_string()) })
+            }
+            Some("MUSIC_PAGE_TYPE_ALBUM") => {
+                album = Some(AlbumRef { title: text.to_string(), browse_id: Some(id.to_string()) })
+            }
+            _ => {}
+        }
+    }
+    (artists, album)
+}
+
+fn page_type_of_endpoint(nav: &Value) -> Option<&str> {
+    nav.get("browseEndpoint").and_then(page_type)
+}
+
+#[cfg(test)]
+mod lyrics_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_timed_lyrics_with_string_or_number_times() {
+        let root = json!({"contents": {"elementRenderer": {"newElement": {"type": {"componentType": {"model": {
+            "timedLyricsModel": {"lyricsData": {"timedLyricsData": [
+                {"lyricLine": "first", "cueRange": {"startTimeMilliseconds": "1200"}},
+                {"lyricLine": "second", "cueRange": {"startTimeMilliseconds": 3400}}
+            ]}}}}}}}}});
+        let l = parse_lyrics_response(&root).expect("timed");
+        assert_eq!(l.lines, vec!["first", "second"]);
+        assert_eq!(l.times_ms, Some(vec![1200, 3400]));
     }
 }

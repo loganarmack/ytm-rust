@@ -21,6 +21,7 @@ rubato = "0.16"
 rodio = { version = "0.20", default-features = false, features = ["symphonia-aac", "symphonia-isomp4", "symphonia-mp3", "symphonia-vorbis", "symphonia-flac", "symphonia-wav"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
 sha1 = "0.10"
 souvlaki = "0.8"
 symphonia = { version = "0.5", features = ["aac", "isomp4", "mkv", "mp3", "vorbis", "flac", "wav"] }

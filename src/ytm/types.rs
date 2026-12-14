@@ -172,6 +172,18 @@ pub struct NextUpResult {
 pub struct LyricsData {
     pub lines: Vec<String>,
     pub source: Option<String>,
+    /// Start time (ms) of each line, when the lyrics are time-synced.
+    pub times_ms: Option<Vec<u64>>,
+}
+
+/// What the watch page says about the song being played.
+#[derive(Debug, Clone, Default)]
+pub struct TrackInfo {
+    /// The account's rating (signed in only).
+    pub like: Option<LikeStatus>,
+    /// Linked artists and album, for songs whose list didn't carry them.
+    pub artists: Vec<ArtistRef>,
+    pub album: Option<AlbumRef>,
 }
 
 #[derive(Debug, Clone)]

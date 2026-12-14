@@ -8,12 +8,15 @@ use serde_json::{Value, json};
 use super::auth::{AuthCredentials, YTM_ORIGIN};
 use super::parser::{
     parse_browse_response, parse_lyrics_response, parse_next_response, parse_search_suggestions,
+    parse_watch_links,
 };
 use super::types::{
-    AccountProfile, BrowsePage, LikeStatus, LyricsData, NextUpResult, SearchFilter,
+    AccountProfile, BrowsePage, LikeStatus, LyricsData, NextUpResult, SearchFilter, TrackInfo,
 };
 
 const YTM_BASE: &str = "https://music.youtube.com/youtubei/v1";
+/// Android YouTube Music client version used to fetch time-synced lyrics.
+const ANDROID_MUSIC_VERSION: &str = "7.27.52";
 const WEB_REMIX_VERSION: &str = "1.20261208.11.00";
 const WEB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
@@ -431,34 +434,66 @@ impl YtmClient {
     }
 
     pub async fn fetch_lyrics(&self, lyrics_browse_id: &str) -> Result<Option<LyricsData>> {
+        // Time-synced lyrics are only served to the Android app; ask as it
+        // first (anonymously), then fall back to the web's plain text.
+        match self.fetch_timed_lyrics(lyrics_browse_id).await {
+            Ok(Some(l)) => return Ok(Some(l)),
+            Ok(None) => {}
+            Err(e) => tracing::debug!("Timed lyrics unavailable: {e}"),
+        }
         let json = self
             .post_ytm("browse", json!({ "browseId": lyrics_browse_id }))
             .await?;
         Ok(parse_lyrics_response(&json))
     }
 
+    async fn fetch_timed_lyrics(&self, lyrics_browse_id: &str) -> Result<Option<LyricsData>> {
+        let body = json!({
+            "browseId": lyrics_browse_id,
+            "context": { "client": {
+                "clientName": "ANDROID_MUSIC",
+                "clientVersion": ANDROID_MUSIC_VERSION,
+                "androidSdkVersion": 34,
+                "hl": "en",
+            }},
+        });
+        let resp = self
+            .http
+            .post(format!("{YTM_BASE}/browse?prettyPrint=false"))
+            .header(CONTENT_TYPE, "application/json")
+            .header(ORIGIN, YTM_ORIGIN)
+            .header(USER_AGENT, WEB_USER_AGENT)
+            .json(&body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("HTTP {}", resp.status()));
+        }
+        let json: Value = resp.json().await?;
+        Ok(parse_lyrics_response(&json).filter(|l| l.times_ms.is_some()))
+    }
+
     /// The signed-in account's rating of one song. Queue, search and list
     /// responses don't carry it; the watch ("next") response does, in the
     /// player overlay's like button.
-    pub async fn fetch_like_status(&self, video_id: &str) -> Result<LikeStatus> {
-        if !self.is_authenticated() {
-            return Err(anyhow!("not signed in"));
-        }
+    pub async fn fetch_track_info(&self, video_id: &str) -> Result<TrackInfo> {
         let json = self.post_ytm("next", json!({ "videoId": video_id, "isAudioOnly": true })).await?;
-        let status = json
-            .pointer("/playerOverlays/playerOverlayRenderer/actions")
-            .and_then(Value::as_array)
-            .and_then(|actions| {
-                actions
+        let like = self
+            .is_authenticated()
+            .then(|| {
+                json.pointer("/playerOverlays/playerOverlayRenderer/actions")
+                    .and_then(Value::as_array)?
                     .iter()
                     .find_map(|a| a.pointer("/likeButtonRenderer/likeStatus").and_then(Value::as_str))
             })
-            .ok_or_else(|| anyhow!("no like status for {video_id}"))?;
-        Ok(match status {
-            "LIKE" => LikeStatus::Like,
-            "DISLIKE" => LikeStatus::Dislike,
-            _ => LikeStatus::Indifferent,
-        })
+            .flatten()
+            .map(|s| match s {
+                "LIKE" => LikeStatus::Like,
+                "DISLIKE" => LikeStatus::Dislike,
+                _ => LikeStatus::Indifferent,
+            });
+        let (artists, album) = parse_watch_links(&json, video_id);
+        Ok(TrackInfo { like, artists, album })
     }
 
     pub async fn set_like_status(&self, video_id: &str, status: LikeStatus) -> Result<()> {

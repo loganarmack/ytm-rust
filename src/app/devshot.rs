@@ -163,6 +163,13 @@ impl YtmApp {
                         }
                     },
                     "signin" => self.show_signin_modal = !self.show_signin_modal,
+                    // A fake cookie of realistic length (layout testing only).
+                    "fakecookie" => self.cookie_draft = "NAME=".to_string() + &"x".repeat(3000),
+                    "size" => {
+                        if let Some((w, h)) = arg.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
+                        }
+                    }
                     "quit" => {
                         self.quitting = true;
                         self.audio.stop();
